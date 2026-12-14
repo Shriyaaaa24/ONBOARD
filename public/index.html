@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f6f7f4">
+  <title>Hiring Workbench</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <a class="brand" href="#pipeline"><span class="brand-icon" aria-hidden="true">↗</span><span>Hiring<br>Workbench</span></a>
+    <nav aria-label="Workspace">
+      <a href="#pipeline" data-tab="pipeline"><span aria-hidden="true">▤</span>Pipeline</a>
+      <a href="#roles" data-tab="roles"><span aria-hidden="true">▣</span>Open roles</a>
+      <a href="#automations" data-tab="automations"><span aria-hidden="true">⚡</span>Automations</a>
+      <a href="#queue" data-tab="queue"><span aria-hidden="true">▱</span>Review queue</a>
+    </nav>
+    <div class="sidebar-footer"><span class="status-dot"></span>Local workspace</div>
+  </aside>
+  <main>
+    <header class="topbar"><p>Recruiting workspace</p><button class="primary" id="add-candidate" type="button">+ Add candidate</button></header>
+    <section id="content" aria-live="polite"><p>Loading workspace…</p></section>
+    <p id="notice" class="notice" role="status" hidden></p>
+  </main>
+  <dialog id="editor" aria-labelledby="editor-title">
+    <form id="editor-form">
+      <div class="dialog-header"><h2 id="editor-title"></h2><button class="close" type="button" id="dismiss" aria-label="Close">×</button></div>
+      <div id="editor-fields"></div>
+      <p class="form-error" id="form-error" role="alert" hidden></p>
+      <button class="primary" id="save" type="submit">Save</button>
+    </form>
+  </dialog>
+</body>
+</html>
