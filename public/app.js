@@ -5,7 +5,15 @@ const fields = document.querySelector('#editor-fields');
 const form = document.querySelector('#editor-form');
 const save = document.querySelector('#save');
 const formError = document.querySelector('#form-error');
-const pipelineFilters = { text: '', job: '' };
+const login = document.querySelector('#login');
+const loginForm = document.querySelector('#login-form');
+const loginError = document.querySelector('#login-error');
+const signOut = document.querySelector('#sign-out');
+const pipelineFilters = { text: '', job: '', stage: '' };
+const interviewStages = new Set(['Technical Round 1', 'Technical Round 2', 'Technical Round 3', 'Technical Round 4',
+  'Engineering Leader or Leadership Round', 'Client Round 1', 'Client Round 2']);
+const protectedStages = new Set(['Joining Kit Pending', 'Yet to Join', 'Hired']);
+let configuring;
 let state;
 let onSave;
 let noticeTimeout;
@@ -25,19 +33,64 @@ const button = (label, handler, className = 'secondary') => el('button', { type:
 const empty = message => el('p', { className: 'empty' }, message);
 const pill = (label, color = '') => el('span', { className: 'pill ' + color }, label);
 const titles = {
-  pipeline: ['Candidate pipeline', 'Track every candidate from application to offer acceptance.'],
+  pipeline: ['Hiring pipeline', 'Track applicants, interview rounds, offers, and joining by role.'],
   roles: ['Open roles', 'Manage the roles your team is hiring for.'],
   automations: ['Automations', 'Control what happens when a hiring event occurs.'],
   queue: ['Review queue', 'Work through generated tasks and candidate message drafts.']
 };
 
-async function fetchState(path = '/api/state', body) {
+async function request(path, body) {
   const response = await fetch(path, body === undefined ? {} : {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
   });
   const result = await response.json();
-  if (!response.ok) throw new Error(result.error);
-  state = result;
+  if (!response.ok) {
+    const error = new Error(result.error);
+    error.status = response.status;
+    throw error;
+  }
+  return result;
+}
+
+async function fetchState(path = '/api/state', body) {
+  try {
+    state = await request(path, body);
+  } catch (error) {
+    if (error.status === 401) {
+      if (dialog.open) dialog.close();
+      showLogin(false);
+    }
+    throw error;
+  }
+}
+
+function setWorkspaceVisible(visible) {
+  document.body.classList.toggle('signed-out', !visible);
+  document.querySelector('#workspace').hidden = !visible;
+  document.querySelector('#workspace-nav').hidden = !visible;
+  login.hidden = visible;
+}
+
+function showLogin(needsSetup) {
+  configuring = needsSetup;
+  state = undefined;
+  content.replaceChildren();
+  document.querySelector('#login-title').textContent = needsSetup ? 'Set up Hiring Workbench' : 'Sign in to Hiring Workbench';
+  document.querySelector('#login-copy').textContent = needsSetup
+    ? 'Create the account for this local workspace. Use a password of at least 12 characters.'
+    : 'Open your jobs, candidate records, and hiring tasks.';
+  const password = loginForm.elements.password;
+  password.autocomplete = needsSetup ? 'new-password' : 'current-password';
+  loginForm.reset();
+  loginError.hidden = true;
+  document.querySelector('#login-button').textContent = needsSetup ? 'Create workspace account' : 'Sign in';
+  setWorkspaceVisible(false);
+}
+
+async function showWorkspace() {
+  await fetchState();
+  setWorkspaceVisible(true);
+  render();
 }
 
 function notify(message) {
@@ -114,7 +167,11 @@ function addCandidate() {
 }
 
 function addRole() {
-  editor('Create role', [input('Role title', 'title'), input('Team', 'team'), input('Location', 'location')], async values => {
+  editor('Create role', [
+    input('Role title', 'title'), input('Team', 'team'), input('Location', 'location'),
+    input('Positions', 'positions', { type: 'number', value: 1, min: 1, max: 10000 }),
+    input('Hiring lead', 'lead', { required: false })
+  ], async values => {
     await fetchState('/api/jobs', values);
     return 'Role created.';
   }, 'Create role');
@@ -127,14 +184,36 @@ function candidateDetails(candidate) {
   if (candidate.interview_at) {
     controls.push(el('p', { className: 'detail-note' }, 'Interview: ' + new Date(candidate.interview_at).toLocaleString()));
   }
-  if (candidate.stage !== 'Hired') {
-    controls.push(select('Stage', 'stage', state.stages.filter(value => value !== 'Hired').map(value => [value, value]), candidate.stage));
+  const offer = state.offers.find(item => item.candidate_id === candidate.id);
+  if (offer) controls.push(el('h3', {}, 'Offer terms'), el('p', { className: 'detail-note' }, offer.terms));
+  const interviews = state.interviews.filter(item => item.candidate_id === candidate.id);
+  if (interviews.length) {
+    controls.push(el('h3', {}, 'Interview rounds'), ...interviews.map(interview => el('div', { className: 'detail-section' },
+      el('strong', {}, interview.round),
+      el('p', { className: 'detail-note' }, new Date(interview.scheduled_at).toLocaleString()),
+      interview.feedback ? el('p', {}, interview.feedback) : null,
+      button(interview.feedback ? 'Edit feedback' : 'Record feedback', () => feedbackEditor(candidate, interview))
+    )));
+  }
+  const canMove = !protectedStages.has(candidate.stage);
+  if (canMove) {
+    const options = state.stages.filter(value => !protectedStages.has(value) && (value !== 'Offered' || candidate.stage === value));
+    controls.push(select('Stage', 'stage', options.map(value => [value, value]), candidate.stage));
   }
   const actions = el('div', { className: 'action-row' });
-  if (['Applied', 'Screening', 'Interview'].includes(candidate.stage)) {
-    actions.append(button(candidate.interview_at ? 'Reschedule' : 'Schedule interview', () => schedule(candidate)));
+  if (['Applied', 'Screening'].includes(candidate.stage) || interviewStages.has(candidate.stage)) {
+    actions.append(button('Schedule interview', () => schedule(candidate)));
   }
-  if (candidate.stage === 'Offer') {
+  if (candidate.stage === 'Offer Negotiation TA') {
+    actions.append(button(offer ? 'Edit offer draft' : 'Draft offer', () => editor('Draft offer', [
+      textArea('Offer terms', 'terms', offer?.terms)
+    ], async values => {
+      await fetchState('/api/candidates/' + candidate.id, { action: 'draft-offer', terms: values.terms });
+      return 'Offer draft saved to the review queue.';
+    }, 'Save draft')));
+    if (offer) actions.append(candidateAction(candidate, 'offer', 'Record offer sent'));
+  }
+  if (candidate.stage === 'Offered') {
     actions.append(button('Record offer acceptance', () => editor('Record offer acceptance', [
       el('p', {}, 'Record acceptance for ' + candidate.name + ' and start the enabled onboarding workflow.')
     ], async () => {
@@ -142,19 +221,40 @@ function candidateDetails(candidate) {
       return 'Offer acceptance recorded.';
     }, 'Record acceptance')));
   }
+  if (candidate.stage === 'Joining Kit Pending') actions.append(candidateAction(candidate, 'kit', 'Mark joining kit complete'));
+  if (candidate.stage === 'Yet to Join') actions.append(candidateAction(candidate, 'join', 'Mark candidate hired'));
   if (actions.childElementCount) controls.push(actions);
   controls.push(el('h3', {}, 'Activity'), el('ul', { className: 'activity' }, history.map(item => el('li', {}, item.message))));
-  editor(candidate.name, controls, candidate.stage === 'Hired' ? null : async values => {
+  editor(candidate.name, controls, !canMove ? null : async values => {
     await fetchState('/api/candidates/' + candidate.id, { action: 'move', stage: values.stage });
     return 'Candidate updated.';
   }, 'Save stage');
 }
 
+function textArea(label, name, value = '') {
+  return el('label', {}, el('span', {}, label), el('textarea', { name, value, maxLength: 4000, rows: 4, required: true }));
+}
+
+function feedbackEditor(candidate, interview) {
+  editor('Interview feedback', [textArea('Feedback for ' + interview.round, 'feedback', interview.feedback ?? '')], async values => {
+    await fetchState('/api/candidates/' + candidate.id, { action: 'feedback', interviewId: interview.id, feedback: values.feedback });
+    return 'Interview feedback saved.';
+  });
+}
+
+function candidateAction(candidate, action, label) {
+  return button(label, () => editor(label, [el('p', {}, candidate.name + ' · ' + candidate.title)], async () => {
+    await fetchState('/api/candidates/' + candidate.id, { action });
+    return 'Candidate updated.';
+  }, 'Confirm'));
+}
+
 function schedule(candidate) {
   editor('Schedule interview', [el('p', { className: 'detail-note' }, candidate.name + ' · ' + candidate.title),
+    select('Round', 'round', [...interviewStages].map(round => [round, round]), interviewStages.has(candidate.stage) ? candidate.stage : ''),
     input('Date and time (your local time)', 'time', { type: 'datetime-local' })
   ], async values => {
-    await fetchState('/api/candidates/' + candidate.id, { action: 'schedule', time: new Date(values.time).toISOString() });
+    await fetchState('/api/candidates/' + candidate.id, { action: 'schedule', round: values.round, time: new Date(values.time).toISOString() });
     return 'Interview saved.';
   }, 'Save interview');
 }
@@ -164,44 +264,68 @@ function pipeline() {
   const metrics = [
     ['Open roles', state.jobs.filter(job => job.status === 'Open').length],
     ['Active candidates', active.length],
-    ['In interview', active.filter(candidate => candidate.stage === 'Interview').length],
-    ['Offers accepted', state.candidates.filter(candidate => candidate.stage === 'Hired').length]
+    ['In interview', active.filter(candidate => interviewStages.has(candidate.stage)).length],
+    ['Hired', state.candidates.filter(candidate => candidate.stage === 'Hired').length]
   ];
-  const board = el('div', { className: 'board', 'aria-label': 'Candidate stages' });
-  function drawBoard() {
+  const candidatesView = el('div', { className: 'rows', id: 'pipeline-candidates', 'aria-label': 'Filtered candidates' });
+  const filter = select('Filter by role', 'filter', [['', 'All roles'], ...state.jobs.map(job => [job.id, job.title])], pipelineFilters.job);
+  const jobControl = filter.querySelector('select');
+  const stageFilter = select('Filter by stage', 'stage-filter', [['', 'All stages'], ...state.stages.map(stage => [stage, stage])], pipelineFilters.stage);
+  const stageControl = stageFilter.querySelector('select');
+  function drawCandidates() {
     const search = pipelineFilters.text.toLowerCase().trim();
     const candidates = state.candidates.filter(candidate =>
       (!pipelineFilters.job || String(candidate.job_id) === pipelineFilters.job) &&
+      (!pipelineFilters.stage || candidate.stage === pipelineFilters.stage) &&
       [candidate.name, candidate.email, candidate.title].some(value => value.toLowerCase().includes(search))
     );
-    board.replaceChildren(...state.stages.map((stage, index) => {
-      const matches = candidates.filter(candidate => candidate.stage === stage);
-      return el('section', { className: 'lane lane-' + index },
-        el('h2', {}, el('span', { className: 'lane-dot' }), stage, el('span', { className: 'lane-count' }, String(matches.length))),
-        matches.length ? matches.map(candidate => el('button', {
-          className: 'candidate', type: 'button', onclick: () => candidateDetails(candidate)
-        },
-        el('span', { className: 'initials', 'aria-hidden': 'true' }, candidate.name.split(/\s+/).slice(0, 2).map(word => word[0]).join('')),
-        el('strong', {}, candidate.name), el('span', { className: 'role-name' }, candidate.title),
-        pill(candidate.source), candidate.interview_at ? el('small', {}, new Date(candidate.interview_at).toLocaleDateString()) : null
-        )) : empty('No candidates')
-      );
-    }));
+    candidatesView.replaceChildren(...(candidates.length ? candidates.map(candidate => el('article', { className: 'row' },
+      el('div', {}, el('h3', {}, candidate.name), el('p', {}, candidate.title + ' · ' + candidate.source)),
+      el('div', { className: 'action-row' }, pill(candidate.stage), button('Open record', () => candidateDetails(candidate)))
+    )) : [empty('No candidates match these filters.')]));
   }
   const search = el('input', {
     type: 'search', placeholder: 'Search candidates', 'aria-label': 'Search candidates', value: pipelineFilters.text,
-    oninput: event => { pipelineFilters.text = event.target.value; drawBoard(); }
+    oninput: event => { pipelineFilters.text = event.target.value; drawCandidates(); }
   });
-  const filter = select('Filter by role', 'filter', [['', 'All roles'], ...state.jobs.map(job => [job.id, job.title])], pipelineFilters.job);
-  filter.querySelector('select').addEventListener('change', event => {
-    pipelineFilters.job = event.target.value;
-    drawBoard();
+  jobControl.addEventListener('change', () => {
+    pipelineFilters.job = jobControl.value;
+    drawCandidates();
   });
-  drawBoard();
+  stageControl.addEventListener('change', () => {
+    pipelineFilters.stage = stageControl.value;
+    drawCandidates();
+  });
+  const counts = new Map();
+  for (const candidate of state.candidates) {
+    const key = candidate.job_id + '/' + candidate.stage;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  const header = el('thead', {}, el('tr', {}, ['Job title', 'Positions', 'Lead', ...state.stages].map(label => el('th', { scope: 'col' }, label))));
+  const body = el('tbody', {}, state.jobs.map(job => el('tr', {},
+    el('th', { scope: 'row' }, job.title), el('td', {}, String(job.positions)), el('td', {}, job.lead || '—'),
+    ...state.stages.map(stage => {
+      const count = counts.get(job.id + '/' + stage) ?? 0;
+      return el('td', {}, count ? el('button', {
+        type: 'button', className: 'stage-count', 'aria-label': job.title + ': ' + count + ' in ' + stage,
+        onclick() {
+          jobControl.value = pipelineFilters.job = String(job.id);
+          stageControl.value = pipelineFilters.stage = stage;
+          search.value = pipelineFilters.text = '';
+          drawCandidates();
+          candidatesView.scrollIntoView({ block: 'nearest' });
+        }
+      }, String(count)) : '0');
+    })
+  )));
+  drawCandidates();
   return [
     el('div', { className: 'metrics' }, metrics.map(([name, value]) => el('article', { className: 'metric' }, el('p', {}, name), el('strong', {}, String(value))))),
-    el('div', { className: 'section-bar' }, el('h2', {}, 'Hiring stages'), el('div', { className: 'filters' }, search, filter)),
-    board
+    el('div', { className: 'section-bar' }, el('h2', {}, 'Hiring stages'), button('+ Create role', addRole)),
+    el('div', { className: 'pipeline-scroll', tabIndex: 0, role: 'region', 'aria-label': 'Hiring stages by role' },
+      el('table', { className: 'pipeline-table' }, header, body)),
+    el('div', { className: 'section-bar candidate-bar' }, el('h2', {}, 'Candidates'), el('div', { className: 'filters' }, search, filter, stageFilter)),
+    candidatesView
   ];
 }
 
@@ -209,7 +333,8 @@ function roles() {
   return [
     el('div', { className: 'section-bar' }, el('h2', {}, 'Role inventory'), button('+ Create role', addRole)),
     el('div', { className: 'rows' }, state.jobs.map(job => el('article', { className: 'row' },
-      el('div', {}, el('h3', {}, job.title), el('p', {}, job.team + ' · ' + job.location)),
+      el('div', {}, el('h3', {}, job.title), el('p', {}, job.team + ' · ' + job.location + ' · ' + job.positions + ' open position' + (job.positions === 1 ? '' : 's')),
+        job.lead ? el('p', {}, 'Lead: ' + job.lead) : null),
       el('div', { className: 'action-row' }, pill(job.status, job.status === 'Open' ? 'green' : ''),
         button(job.status === 'Open' ? 'Close role' : 'Reopen role', () => mutate('/api/jobs/' + job.id,
           { status: job.status === 'Open' ? 'Closed' : 'Open' }, 'Role updated.')))
@@ -251,13 +376,40 @@ function render() {
 }
 
 const addCandidateButton = document.querySelector('#add-candidate');
-addCandidateButton.disabled = true;
 addCandidateButton.addEventListener('click', addCandidate);
 window.addEventListener('hashchange', render);
+loginForm.addEventListener('submit', async event => {
+  event.preventDefault();
+  const button = document.querySelector('#login-button');
+  button.disabled = true;
+  loginError.hidden = true;
+  try {
+    await request(configuring ? '/api/setup' : '/api/login', Object.fromEntries(new FormData(loginForm)));
+    loginForm.reset();
+    await showWorkspace();
+  } catch (error) {
+    if (error.status === 409) showLogin(false);
+    loginError.textContent = error.message;
+    loginError.hidden = false;
+  } finally {
+    button.disabled = false;
+  }
+});
+signOut.addEventListener('click', async () => {
+  try {
+    await request('/api/logout', {});
+    if (dialog.open) dialog.close();
+    showLogin(false);
+  } catch (error) {
+    notify(error.message);
+  }
+});
 try {
-  await fetchState();
-  addCandidateButton.disabled = false;
-  render();
+  const session = await request('/api/session');
+  if (session.user) await showWorkspace();
+  else showLogin(!session.configured);
 } catch (error) {
-  content.replaceChildren(empty('Could not load the workspace. ' + error.message));
+  showLogin(false);
+  loginError.textContent = error.message;
+  loginError.hidden = false;
 }

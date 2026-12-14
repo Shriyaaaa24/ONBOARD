@@ -9,7 +9,18 @@
   <script type="module" src="/app.js"></script>
 </head>
 <body>
-  <aside class="sidebar">
+  <section id="login" class="login" hidden>
+    <form id="login-form" class="login-card">
+      <span class="brand-icon" aria-hidden="true">↗</span>
+      <h1 id="login-title">Sign in</h1>
+      <p id="login-copy"></p>
+      <label><span>Email</span><input name="email" type="email" autocomplete="username" required></label>
+      <label><span>Password</span><input name="password" type="password" minlength="12" maxlength="128" required></label>
+      <p id="login-error" class="form-error" role="alert" hidden></p>
+      <button id="login-button" type="submit" class="primary">Sign in</button>
+    </form>
+  </section>
+  <aside id="workspace-nav" class="sidebar" hidden>
     <a class="brand" href="#pipeline"><span class="brand-icon" aria-hidden="true">↗</span><span>Hiring<br>Workbench</span></a>
     <nav aria-label="Workspace">
       <a href="#pipeline" data-tab="pipeline"><span aria-hidden="true">▤</span>Pipeline</a>
@@ -19,8 +30,8 @@
     </nav>
     <div class="sidebar-footer"><span class="status-dot"></span>Local workspace</div>
   </aside>
-  <main>
-    <header class="topbar"><p>Recruiting workspace</p><button class="primary" id="add-candidate" type="button">+ Add candidate</button></header>
+  <main id="workspace" hidden>
+    <header class="topbar"><p>Recruiting workspace</p><div class="action-row"><button class="secondary" id="sign-out" type="button">Sign out</button><button class="primary" id="add-candidate" type="button">+ Add candidate</button></div></header>
     <section id="content" aria-live="polite"><p>Loading workspace…</p></section>
     <p id="notice" class="notice" role="status" hidden></p>
   </main>

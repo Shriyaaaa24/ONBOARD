@@ -45,7 +45,10 @@ export function createWorkbenchServer(db) {
     try {
       const path = new URL(req.url, 'http://' + host).pathname;
       if (req.method === 'GET') {
-        if (path === '/api/state') return json(200, db.snapshot());
+        if (path === '/api/session') return json(200, { configured: db.accounts.configured(), user: db.accounts.read(req.headers.cookie) });
+        if (path === '/api/state') {
+          return db.accounts.read(req.headers.cookie) ? json(200, db.snapshot()) : json(401, { error: 'Sign in to continue.' });
+        }
         const asset = assets.get(path);
         if (asset) return send(res, 200, asset[1], readFileSync(new URL('./public/' + asset[0], import.meta.url)));
       }
@@ -53,6 +56,17 @@ export function createWorkbenchServer(db) {
         const origin = req.headers.origin;
         if (origin && origin !== 'http://' + host) return json(403, { error: 'Request origin is not authorized.' });
         const body = await readBody(req);
+        if (path === '/api/setup' || path === '/api/login') {
+          const result = db.accounts.start(body, path === '/api/setup');
+          if (result.error) return json(result.status, { error: result.error });
+          res.setHeader('Set-Cookie', result.cookie);
+          return json(200, { user: { email: result.email } });
+        }
+        if (path === '/api/logout') {
+          res.setHeader('Set-Cookie', db.accounts.end(req.headers.cookie));
+          return json(200, {});
+        }
+        if (!db.accounts.read(req.headers.cookie)) return json(401, { error: 'Sign in to continue.' });
         const job = path.match(/^\/api\/jobs\/(\d+)$/);
         const candidate = path.match(/^\/api\/candidates\/(\d+)$/);
         const workflow = path.match(/^\/api\/workflows\/([a-z]+)$/);
