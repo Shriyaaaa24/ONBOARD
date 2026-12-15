@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import { randomUUID } from 'node:crypto';
 import { createAccounts } from './accounts.mjs';
 
 export const interviewStages = [
@@ -30,6 +31,7 @@ function field(value, label, limit = 120, optional = false) {
 export function openWorkbench(path) {
   const db = new DatabaseSync(path);
   db.exec('PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;');
+  const accounts = createAccounts(db);
   db.exec(
     'CREATE TABLE IF NOT EXISTS jobs (id INTEGER PRIMARY KEY, title TEXT NOT NULL, team TEXT NOT NULL, location TEXT NOT NULL, status TEXT NOT NULL);' +
     'CREATE TABLE IF NOT EXISTS candidates (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL, job_id INTEGER NOT NULL REFERENCES jobs(id), stage TEXT NOT NULL, source TEXT NOT NULL, interview_at TEXT, UNIQUE(email, job_id));' +
@@ -47,6 +49,11 @@ export function openWorkbench(path) {
     "UPDATE candidates SET stage = 'Offered' WHERE stage = 'Offer';" +
     "INSERT OR IGNORE INTO interviews (candidate_id, round, scheduled_at) SELECT id, 'Technical Round 1', interview_at FROM candidates WHERE interview_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM interviews WHERE candidate_id = candidates.id);"
   );
+  const interviewColumns = db.prepare('PRAGMA table_info(interviews)').all().map(column => column.name);
+  if (!interviewColumns.includes('interviewer_id')) db.exec('ALTER TABLE interviews ADD COLUMN interviewer_id INTEGER REFERENCES staff(id)');
+  if (!interviewColumns.includes('duration')) db.exec('ALTER TABLE interviews ADD COLUMN duration INTEGER NOT NULL DEFAULT 30');
+  if (!interviewColumns.includes('location')) db.exec("ALTER TABLE interviews ADD COLUMN location TEXT NOT NULL DEFAULT ''");
+  db.exec("CREATE TABLE IF NOT EXISTS calendar_invites (interview_id INTEGER PRIMARY KEY REFERENCES interviews(id), transaction_id TEXT NOT NULL, event_id TEXT, status TEXT NOT NULL, lease_until INTEGER NOT NULL DEFAULT 0, sent_at TEXT)");
   const setDefault = db.prepare('INSERT OR IGNORE INTO settings VALUES (?, ?)');
   for (const workflow of workflows) setDefault.run(workflow.id, Number(workflow.id !== 'screen'));
   const addJob = db.prepare("INSERT INTO jobs (title, team, location, status, positions, lead) VALUES (?, ?, ?, 'Open', ?, ?)");
@@ -145,7 +152,7 @@ export function openWorkbench(path) {
     });
   }
 
-  function updateCandidate(id, input) {
+  function updateCandidate(id, input, actor) {
     return transaction(() => {
       const person = requirePerson(id);
       if (input.action === 'schedule') {
@@ -157,9 +164,19 @@ export function openWorkbench(path) {
         if (!interviewStages.includes(round)) throw new InputError('Select an interview round.');
         if (!['Applied', 'Screening', ...interviewStages].includes(person.stage)) throw new InputError('This candidate is past interview scheduling.');
         const time = date.toISOString();
-        const existing = db.prepare('SELECT scheduled_at FROM interviews WHERE candidate_id = ? AND round = ?').get(id, round);
-        if (existing?.scheduled_at === time) return person;
-        db.prepare('INSERT INTO interviews (candidate_id, round, scheduled_at) VALUES (?, ?, ?) ON CONFLICT(candidate_id, round) DO UPDATE SET scheduled_at = excluded.scheduled_at').run(id, round, time);
+        const existing = db.prepare('SELECT * FROM interviews WHERE candidate_id = ? AND round = ?').get(id, round);
+        const interviewerId = input.interviewerId === undefined ? existing?.interviewer_id ?? null : Number(input.interviewerId) || null;
+        const duration = Number(input.duration ?? existing?.duration ?? 30);
+        const location = field(input.location ?? existing?.location ?? '', 'Location or meeting link', 500, true);
+        if (interviewerId !== null && accounts.byId(interviewerId)?.role !== 'interviewer') throw new InputError('Select an interviewer account.');
+        if (!Number.isInteger(duration) || duration < 15 || duration > 240) throw new InputError('Duration must be 15 to 240 minutes.');
+        if (existing?.scheduled_at === time && existing.interviewer_id === interviewerId && existing.duration === duration && existing.location === location) return person;
+        if (existing) {
+          const pending = db.prepare("SELECT 1 FROM calendar_invites WHERE interview_id = ? AND status = 'sending' AND lease_until > ?").get(existing.id, Date.now());
+          if (pending) throw new InputError('The calendar invite is sending. Try updating the interview again shortly.');
+          db.prepare("UPDATE calendar_invites SET status = 'changed' WHERE interview_id = ?").run(existing.id);
+        }
+        db.prepare('INSERT INTO interviews (candidate_id, round, scheduled_at, interviewer_id, duration, location) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(candidate_id, round) DO UPDATE SET scheduled_at = excluded.scheduled_at, interviewer_id = excluded.interviewer_id, duration = excluded.duration, location = excluded.location').run(id, round, time, interviewerId, duration, location);
         db.prepare('UPDATE candidates SET interview_at = ? WHERE id = ?').run(time, id);
         changeStage.run(round, id);
         addActivity.run(id, round + (existing ? ' rescheduled' : ' scheduled'));
@@ -168,7 +185,8 @@ export function openWorkbench(path) {
       }
       if (input.action === 'feedback') {
         const feedback = field(input.feedback, 'Interview feedback', 4000);
-        if (!db.prepare('UPDATE interviews SET feedback = ? WHERE candidate_id = ? AND id = ?').run(feedback, id, Number(input.interviewId)).changes) {
+        const assignment = actor?.role === 'interviewer' ? actor.id : null;
+        if (!db.prepare('UPDATE interviews SET feedback = ? WHERE candidate_id = ? AND id = ? AND (? IS NULL OR interviewer_id = ?)').run(feedback, id, Number(input.interviewId), assignment, assignment).changes) {
           throw new InputError('Interview could not be found.');
         }
         addActivity.run(id, 'Interview feedback saved');
@@ -224,21 +242,54 @@ export function openWorkbench(path) {
     });
   }
 
-  function snapshot() {
+  const interviewQuery = 'SELECT interviews.*, staff.email AS interviewer_email, calendar_invites.status AS invite_status, calendar_invites.sent_at AS invite_sent_at FROM interviews LEFT JOIN staff ON staff.id = interviews.interviewer_id LEFT JOIN calendar_invites ON calendar_invites.interview_id = interviews.id';
+
+  function snapshot(user) {
+    if (user?.role === 'interviewer') {
+      return {
+        interviews: db.prepare(interviewQuery + ' JOIN candidates ON candidates.id = interviews.candidate_id JOIN jobs ON jobs.id = candidates.job_id WHERE interviewer_id = ? ORDER BY scheduled_at DESC').all(user.id),
+        candidates: db.prepare('SELECT DISTINCT candidates.id, candidates.name, jobs.title FROM candidates JOIN interviews ON interviews.candidate_id = candidates.id JOIN jobs ON jobs.id = candidates.job_id WHERE interviews.interviewer_id = ?').all(user.id)
+      };
+    }
     return {
       stages,
       jobs: db.prepare('SELECT * FROM jobs ORDER BY id DESC').all(),
       candidates: db.prepare('SELECT candidates.*, jobs.title FROM candidates JOIN jobs ON jobs.id = job_id ORDER BY candidates.id DESC').all(),
       activity: db.prepare('SELECT activity.*, candidates.name FROM activity JOIN candidates ON candidates.id = candidate_id ORDER BY activity.id DESC LIMIT 100').all(),
       outbox: db.prepare('SELECT outbox.*, candidates.name FROM outbox JOIN candidates ON candidates.id = candidate_id ORDER BY outbox.id DESC').all(),
-      interviews: db.prepare('SELECT * FROM interviews ORDER BY scheduled_at DESC').all(),
+      interviews: db.prepare(interviewQuery + ' ORDER BY scheduled_at DESC').all(),
       offers: db.prepare('SELECT * FROM offers').all(),
-      workflows: workflows.map(workflow => ({ ...workflow, enabled: Boolean(ruleEnabled.get(workflow.id).enabled) }))
+      workflows: workflows.map(workflow => ({ ...workflow, enabled: Boolean(ruleEnabled.get(workflow.id).enabled) })),
+      staff: user?.role === 'admin' ? accounts.list() : [],
+      interviewers: accounts.list().filter(account => account.role === 'interviewer')
     };
   }
 
+  function claimInvite(interviewId) {
+    return transaction(() => {
+      const interview = db.prepare('SELECT interviews.*, candidates.email AS candidate_email, jobs.title, staff.email AS interviewer_email FROM interviews JOIN candidates ON candidates.id = candidate_id JOIN jobs ON jobs.id = candidates.job_id LEFT JOIN staff ON staff.id = interviewer_id WHERE interviews.id = ?').get(interviewId);
+      if (!interview || new Date(interview.scheduled_at) <= new Date()) throw new InputError('Select a future interview.');
+      if (interview.candidate_email.endsWith('.test')) throw new InputError('Use a real candidate address. Sample addresses cannot receive invites.');
+      const invite = db.prepare('SELECT * FROM calendar_invites WHERE interview_id = ?').get(interviewId);
+      if (invite?.status === 'sent') return null;
+      if (invite?.status === 'sending' && invite.lease_until > Date.now()) throw new InputError('The calendar invitation is already sending.');
+      const transactionId = invite?.transaction_id || randomUUID();
+      db.prepare("INSERT INTO calendar_invites (interview_id, transaction_id, status, lease_until) VALUES (?, ?, 'sending', ?) ON CONFLICT(interview_id) DO UPDATE SET status = 'sending', lease_until = excluded.lease_until").run(interviewId, transactionId, Date.now() + 60_000);
+      return {
+        savedEvent: invite?.event_id, transactionId, candidateEmail: interview.candidate_email,
+        interviewerEmail: interview.interviewer_email, role: interview.title, round: interview.round,
+        time: interview.scheduled_at, duration: interview.duration, location: interview.location
+      };
+    });
+  }
+
+  function finishInvite(interviewId, eventId) {
+    db.prepare("UPDATE calendar_invites SET status = ?, event_id = COALESCE(?, event_id), sent_at = CASE WHEN ? IS NOT NULL THEN CURRENT_TIMESTAMP ELSE sent_at END, lease_until = 0 WHERE interview_id = ?").run(
+      eventId ? 'sent' : 'failed', eventId, eventId, interviewId);
+  }
+
   return {
-    seed, snapshot, addCandidate, updateCandidate, accounts: createAccounts(db),
+    seed, snapshot, addCandidate, updateCandidate, accounts, claimInvite, finishInvite,
     addJob(input) {
       const positions = Number(input.positions ?? 1);
       if (!Number.isInteger(positions) || positions < 1 || positions > 10000) throw new InputError('Positions must be a whole number from 1 to 10,000.');

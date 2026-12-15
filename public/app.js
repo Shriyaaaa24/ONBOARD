@@ -36,8 +36,11 @@ const titles = {
   pipeline: ['Hiring pipeline', 'Track applicants, interview rounds, offers, and joining by role.'],
   roles: ['Open roles', 'Manage the roles your team is hiring for.'],
   automations: ['Automations', 'Control what happens when a hiring event occurs.'],
-  queue: ['Review queue', 'Work through generated tasks and candidate message drafts.']
+  queue: ['Review queue', 'Work through generated tasks and candidate message drafts.'],
+  staff: ['Staff accounts', 'Create individual accounts for recruiters and interviewers.'],
+  interviews: ['My interviews', 'View your assigned rounds and record candidate feedback.']
 };
+const roleNames = { admin: 'Administrator', recruiter: 'Recruiter', interviewer: 'Interviewer' };
 
 async function request(path, body) {
   const response = await fetch(path, body === undefined ? {} : {
@@ -77,7 +80,7 @@ function showLogin(needsSetup) {
   content.replaceChildren();
   document.querySelector('#login-title').textContent = needsSetup ? 'Set up Hiring Workbench' : 'Sign in to Hiring Workbench';
   document.querySelector('#login-copy').textContent = needsSetup
-    ? 'Create the account for this local workspace. Use a password of at least 12 characters.'
+    ? 'Create the administrator account. Use a password of at least 12 characters.'
     : 'Open your jobs, candidate records, and hiring tasks.';
   const password = loginForm.elements.password;
   password.autocomplete = needsSetup ? 'new-password' : 'current-password';
@@ -190,9 +193,14 @@ function candidateDetails(candidate) {
   if (interviews.length) {
     controls.push(el('h3', {}, 'Interview rounds'), ...interviews.map(interview => el('div', { className: 'detail-section' },
       el('strong', {}, interview.round),
-      el('p', { className: 'detail-note' }, new Date(interview.scheduled_at).toLocaleString()),
+      el('p', { className: 'detail-note' }, interviewTime(interview)),
+      interview.interviewer_email ? el('p', { className: 'detail-note' }, interview.interviewer_email) : null,
+      inviteControls(candidate, interview),
       interview.feedback ? el('p', {}, interview.feedback) : null,
-      button(interview.feedback ? 'Edit feedback' : 'Record feedback', () => feedbackEditor(candidate, interview))
+      el('div', { className: 'action-row' },
+        button(interview.feedback ? 'Edit feedback' : 'Record feedback', () => feedbackEditor(candidate, interview)),
+        (['Applied', 'Screening'].includes(candidate.stage) || interviewStages.has(candidate.stage))
+          ? button('Reschedule', () => schedule(candidate, interview)) : null)
     )));
   }
   const canMove = !protectedStages.has(candidate.stage);
@@ -235,6 +243,39 @@ function textArea(label, name, value = '') {
   return el('label', {}, el('span', {}, label), el('textarea', { name, value, maxLength: 4000, rows: 4, required: true }));
 }
 
+function interviewTime(interview) {
+  return new Date(interview.scheduled_at).toLocaleString() + ' · ' + interview.duration + ' min' + (interview.location ? ' · ' + interview.location : '');
+}
+
+function inviteControls(candidate, interview) {
+  const status = interview.invite_status;
+  const label = { sent: 'Invite sent', changed: 'Update needed', failed: 'Delivery failed', sending: 'Sending or awaiting retry' }[status] ?? 'Invite unsent';
+  const preview = candidate.email.endsWith('.test');
+  const row = el('div', { className: 'action-row' }, pill(label, status === 'sent' ? 'green' : ''));
+  if (status === 'sent' || new Date(interview.scheduled_at) <= new Date()) return row;
+  if (!state.calendarConnected || preview) {
+    row.append(el('p', { className: 'detail-note' }, preview ? 'Sample addresses cannot receive invites.' : 'Microsoft 365 calendar connection required.'));
+    return row;
+  }
+  const action = status === 'changed' ? 'Send calendar update' : status === 'failed' || status === 'sending' ? 'Retry calendar invite' : 'Send calendar invite';
+  row.append(button(action, () => editor(action, [
+    el('p', {}, 'Recipients: ' + [candidate.email, interview.interviewer_email].filter(Boolean).join(', ')),
+    el('p', { className: 'detail-note' }, interview.round + ' · ' + interviewTime(interview))
+  ], async () => {
+    try {
+      await fetchState('/api/interviews/' + interview.id + '/invite', {});
+    } catch (error) {
+      if (error.status === 502) {
+        await fetchState();
+        render();
+      }
+      throw error;
+    }
+    return 'Microsoft Calendar accepted the invitation.';
+  }, action)));
+  return row;
+}
+
 function feedbackEditor(candidate, interview) {
   editor('Interview feedback', [textArea('Feedback for ' + interview.round, 'feedback', interview.feedback ?? '')], async values => {
     await fetchState('/api/candidates/' + candidate.id, { action: 'feedback', interviewId: interview.id, feedback: values.feedback });
@@ -249,12 +290,17 @@ function candidateAction(candidate, action, label) {
   }, 'Confirm'));
 }
 
-function schedule(candidate) {
-  editor('Schedule interview', [el('p', { className: 'detail-note' }, candidate.name + ' · ' + candidate.title),
-    select('Round', 'round', [...interviewStages].map(round => [round, round]), interviewStages.has(candidate.stage) ? candidate.stage : ''),
-    input('Date and time (your local time)', 'time', { type: 'datetime-local' })
+function schedule(candidate, interview) {
+  const date = interview ? new Date(interview.scheduled_at) : null;
+  const time = date ? new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16) : '';
+  editor(interview ? 'Reschedule interview' : 'Schedule interview', [el('p', { className: 'detail-note' }, candidate.name + ' · ' + candidate.title),
+    interview ? el('strong', {}, interview.round) : select('Round', 'round', [...interviewStages].map(round => [round, round]), interviewStages.has(candidate.stage) ? candidate.stage : ''),
+    input('Date and time (your local time)', 'time', { type: 'datetime-local', value: time }),
+    input('Duration (minutes)', 'duration', { type: 'number', min: 15, max: 240, value: interview?.duration ?? 30 }),
+    select('Interviewer', 'interviewerId', [['', 'Unassigned'], ...state.interviewers.map(user => [user.id, user.email])], interview?.interviewer_id),
+    input('Location or meeting link', 'location', { required: false, maxLength: 500, value: interview?.location ?? '' })
   ], async values => {
-    await fetchState('/api/candidates/' + candidate.id, { action: 'schedule', round: values.round, time: new Date(values.time).toISOString() });
+    await fetchState('/api/candidates/' + candidate.id, { ...values, action: 'schedule', round: interview?.round ?? values.round, time: new Date(values.time).toISOString() });
     return 'Interview saved.';
   }, 'Save interview');
 }
@@ -362,12 +408,48 @@ function queue() {
   )))];
 }
 
-const views = { pipeline, roles, automations, queue };
+function staff() {
+  function addStaff() {
+    editor('Create staff account', [
+      input('Work email', 'email', { type: 'email', maxLength: 254, autocomplete: 'off' }),
+      select('Account role', 'role', Object.entries(roleNames), 'recruiter'),
+      input('Initial password', 'password', { type: 'password', minLength: 12, maxLength: 128, autocomplete: 'new-password' })
+    ], async values => {
+      await fetchState('/api/staff', values);
+      return 'Staff account created.';
+    }, 'Create account');
+  }
+  return [el('div', { className: 'section-bar' }, el('h2', {}, 'Workspace accounts'), button('+ Create account', addStaff)),
+    el('div', { className: 'rows' }, state.staff.map(user => el('article', { className: 'row' },
+      el('h3', {}, user.email), pill(roleNames[user.role])
+    )))];
+}
+
+function interviews() {
+  const candidates = new Map(state.candidates.map(candidate => [candidate.id, candidate]));
+  if (!state.interviews.length) return [empty('No interviews are assigned to you.')];
+  return [el('div', { className: 'rows' }, state.interviews.map(interview => {
+    const candidate = candidates.get(interview.candidate_id);
+    return el('article', { className: 'row' },
+      el('div', {}, el('h3', {}, candidate.name), el('p', {}, candidate.title + ' · ' + interview.round),
+        el('p', {}, interviewTime(interview)), interview.feedback ? el('p', {}, interview.feedback) : null),
+      button(interview.feedback ? 'Edit feedback' : 'Record feedback', () => feedbackEditor(candidate, interview)));
+  }))];
+}
+
+const views = { pipeline, roles, automations, queue, staff, interviews };
 function render() {
   if (!state) return;
   const path = location.hash.slice(1);
-  const page = Object.hasOwn(views, path) ? path : 'pipeline';
+  const isInterviewer = state.user.role === 'interviewer';
+  const allowed = isInterviewer ? ['interviews'] : ['pipeline', 'roles', 'automations', 'queue'];
+  if (state.user.role === 'admin') allowed.push('staff');
+  const page = allowed.includes(path) ? path : allowed[0];
+  document.querySelector('#workspace-account').textContent = roleNames[state.user.role] + ' · ' + state.user.email;
+  document.querySelector('#add-candidate').hidden = isInterviewer;
+  document.querySelector('.brand').href = '#' + allowed[0];
   document.querySelectorAll('[data-tab]').forEach(link => {
+    link.hidden = !allowed.includes(link.dataset.tab);
     if (link.dataset.tab === page) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
   });
@@ -378,6 +460,15 @@ function render() {
 const addCandidateButton = document.querySelector('#add-candidate');
 addCandidateButton.addEventListener('click', addCandidate);
 window.addEventListener('hashchange', render);
+document.querySelector('#change-password').addEventListener('click', () => {
+  editor('Change password', [
+    input('Current password', 'currentPassword', { type: 'password', autocomplete: 'current-password', maxLength: 128 }),
+    input('New password', 'password', { type: 'password', autocomplete: 'new-password', minLength: 12, maxLength: 128 })
+  ], async values => {
+    await fetchState('/api/password', values);
+    return 'Password changed.';
+  });
+});
 loginForm.addEventListener('submit', async event => {
   event.preventDefault();
   const button = document.querySelector('#login-button');
